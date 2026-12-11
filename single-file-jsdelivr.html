@@ -10107,10 +10107,29 @@ createWasm().then(() => run());
         }
       },
     }, { highWaterMark: 0 });
+    // Compile watchdog (for machines that stall at "Compiling": a school PC, a browser with the JIT off or little RAM).
+    // After 40 s it says so on screen with what the machine reports, so a stall is not a silent freeze; the same
+    // line goes to the console. It never touches the compile itself.
+    {
+      let t0 = 0, shown = false;
+      const dog = setInterval(() => {
+        if (!/Compiling/.test(status.textContent)) return;   // still downloading
+        if (!t0) t0 = performance.now();
+        const secs = Math.round((performance.now() - t0) / 1000);
+        if (secs < 40) return;
+        const heap = performance.memory ? `, JS heap ${Math.round(performance.memory.usedJSHeapSize / 1048576)} MB` : "";
+        const info = `${navigator.hardwareConcurrency || "?"} cores, ${navigator.deviceMemory ? "~" + navigator.deviceMemory + " GB RAM" : "RAM unknown"}${heap}`;
+        status.textContent = `Compiling... ${secs}s (${info}). Slow machines can take several minutes: leave the tab open and in front.`;
+        if (!shown) { shown = true; console.warn(`[compile] still compiling after ${secs}s; ${info}`); }
+      }, 5000);
+      Module.uewCompileDone = () => clearInterval(dog);
+    }
+    const compileDone = () => { if (Module.uewCompileDone) Module.uewCompileDone(); };
     WebAssembly.instantiateStreaming(
       new Response(stream, { headers: { "Content-Type": "application/wasm" } }),
       imports,
-    ).then(result => done(result.instance, result.module)).catch(error => {
+    ).then(result => { compileDone(); done(result.instance, result.module); }).catch(error => {
+      compileDone();
       // a part's own failure says more than the compiler's "failed to read from a ReadableStream"
       const cause = parts.find(part => part.error);
       status.textContent = `Failed to load: ${(cause ? cause.error : error).message}`;
