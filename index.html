@@ -9922,7 +9922,7 @@ createWasm().then(() => run());
   // Storage themselves: every R2 read is billed, so each block should come down once per browser, not once per visit.
   // A miss is fetched widened to 4 MB, still one request. A changed index.txt drops the whole cache.
   const BLK = 1 << 20, WIDE = 4 << 20, DATA_CACHE = "rl-page-data-v1";
-  const DATA_URL = /\/data(?:-[a-z0-9]+)?\/\d+(?:\.\d+)?$/, INDEX_URL = /\/data(?:-[a-z0-9]+)?\/index\.txt$/;
+  const DATA_URL = /\/data(?:-[a-z0-9]+)?\/\d+(?:\.\d+)?$/, INDEX_URL = /\/data(?:-[a-z0-9]+)?\/index(?:-v2)?\.txt$/;
   const pageCache = () => window.caches && window.isSecureContext && !(navigator.serviceWorker && navigator.serviceWorker.controller);
   const flying = new Map(); // `${url}?b=${block}` (Cache API keys drop a #fragment) -> promise of that block's bytes
   async function cachedRange(u, from, to) {
@@ -9993,18 +9993,19 @@ createWasm().then(() => run());
     return r;
   }
 
-  if (LAZY_SHADERS || window.caches) {
-    window.fetch = (input, init) => {
-      if (typeof input === "string") {
-        const u = swap(input);
-        if (ours(u) && (DATA_URL.test(u) || INDEX_URL.test(u)) && pageCache())
-          return cachedFetch(u, init).catch(e => { console.warn(`[cache] ${u}: ${e && e.message || e}; fetched without the cache`); return realFetch(u, init); });
-        return realFetch(u, init);
-      }
-      if (input instanceof Request) { const u = swap(input.url); if (u !== input.url) return realFetch(new Request(u, input), init); }
-      return realFetch(input, init);
-    };
-  }
+  // the file lists live under index-v2.txt; index.txt is gone, so copies of older pages (which re-read every block
+  // from R2 on every visit) stop loading instead of running up the bill
+  const ver = u => ours(u) ? u.replace(/(\/data(?:-[a-z0-9]+)?)\/index\.txt$/, "$1/index-v2.txt") : u;
+  window.fetch = (input, init) => {
+    if (typeof input === "string") {
+      const u = ver(swap(input));
+      if (ours(u) && (DATA_URL.test(u) || INDEX_URL.test(u)) && pageCache())
+        return cachedFetch(u, init).catch(e => { console.warn(`[cache] ${u}: ${e && e.message || e}; fetched without the cache`); return realFetch(u, init); });
+      return realFetch(u, init);
+    }
+    if (input instanceof Request) { const u = ver(swap(input.url)); if (u !== input.url) return realFetch(new Request(u, input), init); }
+    return realFetch(input, init);
+  };
   if (LAZY_SHADERS) {
     const prefetch = setInterval(() => {
       const F = window.Module && Module.uewFiles;
