@@ -9912,16 +9912,100 @@ createWasm().then(() => run());
   // and a match use are first in the store and put in the browser's cache as soon as the file index is in
   const SCLAZY = { cache: 10531, store: 21128, hotBytes: 50954544 };
   const LAZY_SHADERS = query.get("sclazy") !== "0";
-  if (LAZY_SHADERS) {
-    const realFetch = window.fetch.bind(window);
-    const re = new RegExp(String.raw`\/data\/(index\.txt|(?:${SCLAZY.cache}|${SCLAZY.store})(?:\.\d+)?)$`);
-    const absBase = new URL(ASSET_BASE + "/", location.href).href;
-    const swap = u => u.startsWith(ASSET_BASE + "/") || u.startsWith(absBase) ? u.replace(re, "/data-sclazy/$1") : u;
+  const realFetch = window.fetch.bind(window);
+  const absBase = new URL(ASSET_BASE + "/", location.href).href;
+  const ours = u => u.startsWith(ASSET_BASE + "/") || u.startsWith(absBase);
+  const re = new RegExp(String.raw`\/data\/(index\.txt|(?:${SCLAZY.cache}|${SCLAZY.store})(?:\.\d+)?)$`);
+  const swap = u => LAZY_SHADERS && ours(u) ? u.replace(re, "/data-sclazy/$1") : u;
+
+  // Pages without the site's service worker (the single files, copies on other sites) keep the game data in Cache
+  // Storage themselves: every R2 read is billed, so each block should come down once per browser, not once per visit.
+  // A miss is fetched widened to 4 MB, still one request. A changed index.txt drops the whole cache.
+  const BLK = 1 << 20, WIDE = 4 << 20, DATA_CACHE = "rl-page-data-v1";
+  const DATA_URL = /\/data(?:-[a-z0-9]+)?\/\d+(?:\.\d+)?$/, INDEX_URL = /\/data(?:-[a-z0-9]+)?\/index\.txt$/;
+  const pageCache = () => window.caches && window.isSecureContext && !(navigator.serviceWorker && navigator.serviceWorker.controller);
+  const flying = new Map(); // `${url}?b=${block}` (Cache API keys drop a #fragment) -> promise of that block's bytes
+  async function cachedRange(u, from, to) {
+    const cache = await caches.open(DATA_CACHE);
+    const c0 = Math.floor(from / BLK), c1 = Math.floor((to - 1) / BLK);
+    const got = await Promise.all(Array.from({ length: c1 - c0 + 1 }, async (_, i) => {
+      const k = `${u}?b=${c0 + i}`;
+      if (flying.has(k)) return flying.get(k);
+      const hit = await cache.match(k);
+      return hit ? new Uint8Array(await hit.arrayBuffer()) : null;
+    }));
+    // a block another request started fetching while this one looked in the cache: wait for that one
+    for (let i = 0; i < got.length; i++) got[i] = got[i] || flying.get(`${u}?b=${c0 + i}`) || null;
+    const miss = got.map((b, i) => (b ? -1 : c0 + i)).filter(c => c >= 0);
+    if (miss.length) {
+      const lo = Math.floor(miss[0] * BLK / WIDE) * WIDE, hi = Math.ceil((miss[miss.length - 1] + 1) * BLK / WIDE) * WIDE;
+      const all = realFetch(u, { headers: { Range: `bytes=${lo}-${hi - 1}` } }).then(async r => {
+        if (r.status !== 206) throw new Error(`HTTP ${r.status}`);
+        return new Uint8Array(await r.arrayBuffer());
+      });
+      for (let c = lo / BLK; c < hi / BLK; c++) {
+        const k = `${u}?b=${c}`, i = c - c0;
+        if (flying.has(k)) { if (i >= 0 && i < got.length && !got[i]) got[i] = flying.get(k); continue; }
+        const p = all.then(buf => {
+          const b = buf.slice(c * BLK - lo, c * BLK - lo + BLK); // shorter (or empty) past the end of the part
+          if (b.length) cache.put(k, new Response(b)).catch(() => {});
+          return b;
+        });
+        p.catch(() => {}).finally(() => flying.delete(k));
+        flying.set(k, p);
+        if (i >= 0 && i < got.length && !got[i]) got[i] = p;
+      }
+    }
+    const out = new Uint8Array(to - from);
+    let n = 0;
+    (await Promise.all(got)).forEach((b, i) => {
+      const s = (c0 + i) * BLK, a = Math.max(from, s), e = Math.min(to, s + b.length);
+      if (e > a) { out.set(b.subarray(a - s, e - s), a - from); n += e - a; }
+    });
+    if (n !== to - from) throw new Error(`short read ${n}/${to - from}`);
+    return out;
+  }
+  async function cachedFetch(u, init) {
+    if (INDEX_URL.test(u)) {
+      const r = await realFetch(u, init);
+      if (r.ok) {
+        const cache = await caches.open(DATA_CACHE), sigKey = u + "?sig";
+        const sig = String(new Uint32Array(await crypto.subtle.digest("SHA-256", await r.clone().arrayBuffer()))[0]);
+        const old = await cache.match(sigKey);
+        if (!old || (await old.text()) !== sig) {
+          if (old) await caches.delete(DATA_CACHE);
+          await (await caches.open(DATA_CACHE)).put(sigKey, new Response(sig));
+        }
+      }
+      return r;
+    }
+    const range = /^bytes=(\d+)-(\d+)$/.exec(new Headers(init && init.headers).get("Range") || "");
+    if (range) {
+      const from = +range[1], to = +range[2] + 1;
+      const buf = await cachedRange(u, from, to);
+      return new Response(buf, { status: 206, headers: { "Content-Type": "application/octet-stream", "Content-Range": `bytes ${from}-${to - 1}/*` } });
+    }
+    const cache = await caches.open(DATA_CACHE);
+    const hit = await cache.match(u);
+    if (hit) return hit;
+    const r = await realFetch(u, init);
+    if (r.status === 200 && !(r.headers.get("Content-Type") || "").startsWith("text/html")) await cache.put(u, r.clone());
+    return r;
+  }
+
+  if (LAZY_SHADERS || window.caches) {
     window.fetch = (input, init) => {
-      if (typeof input === "string") return realFetch(swap(input), init);
+      if (typeof input === "string") {
+        const u = swap(input);
+        if (ours(u) && (DATA_URL.test(u) || INDEX_URL.test(u)) && pageCache())
+          return cachedFetch(u, init).catch(e => { console.warn(`[cache] ${u}: ${e && e.message || e}; fetched without the cache`); return realFetch(u, init); });
+        return realFetch(u, init);
+      }
       if (input instanceof Request) { const u = swap(input.url); if (u !== input.url) return realFetch(new Request(u, input), init); }
       return realFetch(input, init);
     };
+  }
+  if (LAZY_SHADERS) {
     const prefetch = setInterval(() => {
       const F = window.Module && Module.uewFiles;
       if (!F || !F.files || !F.files.length) return;
