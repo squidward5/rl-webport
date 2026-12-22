@@ -4356,7 +4356,7 @@ var stringToUTF8Array = (str, heap, outIdx, maxBytesToWrite) => {
   
       // Only cache full string reads (when maxBytesToRead is omitted).
       // We use `== null` here since its shorter than `=== undefined`
-      var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 3371514;
+      var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 3377306;
       if (useCache) {
         var rtn = UTF8ToString_cache[ptr];
         if (rtn != null) {
@@ -9621,12 +9621,12 @@ createWasm().then(() => run());
   }
 
   // gzip-compressed code parts (327 MB of code, ThinLTO -O3 build, is ~61 MB on the wire); each part is decompressed as it arrives
-  const wasmParts = Array.from({ length: 4 }, (_, index) => `r2-gz-l16/game.wasm.${index}.gz`); // single-file.html: the cooperative-thread build
+  const wasmParts = Array.from({ length: 8 }, (_, index) => `r2-gz-u8/game.wasm.${index}.gz`); // single-file.html: the cooperative-thread build
   // Browsers without WebGPU get WebGL 2, which only works on the page's own thread: the cooperative-thread build
   // (game-coop.js, every game thread a green thread here, switched with JSPI) and its parts; account.js loads one or
   // the other. ?gl=1 / ?gl=0 force WebGL / WebGPU. (make-single-file.py keeps this line and game-coop.js up to date.)
-  const COOP = { tag: "l16", parts: 4 };
-  window.uewCoopParts = Array.from({ length: 4 }, (_, index) => `r2-gz-l16/game.wasm.${index}.gz`);
+  const COOP = { tag: "u8", parts: 8 };
+  window.uewCoopParts = Array.from({ length: 8 }, (_, index) => `r2-gz-u8/game.wasm.${index}.gz`);
   window.uewCoopGlue = `game-coop.js?v=${COOP.tag}-20261129a`;
   // Is there a WebGPU adapter this page can really use? Asked once; account.js shows the reason on the start screen
   // when it falls back to the WebGL 2 build, which is much slower (a browser can have WebGPU's API and still get no
@@ -11743,9 +11743,13 @@ createWasm().then(() => run());
     box.remove();
     const s = document.createElement("script");
     // WebGPU: the four-thread build; no WebGPU: the cooperative-thread build, drawing with WebGL 2 (loader.js)
-    Promise.resolve(window.uewUseWebGL).then(webgl => {
-      if (webgl) {
-        window.Module.uewWebGL = 1;
+    // (window.uewLowMem: the ultra-low-memory build on iPhone and iPad, with either of the two; ios.js)
+    Promise.all([window.uewUseWebGL, window.uewLowMem]).then(([webgl, lowMem]) => {
+      if (webgl) window.Module.uewWebGL = 1;
+      if (lowMem) {
+        window.Module.uewWasmParts = lowMem.parts;
+        s.src = lowMem.glue;
+      } else if (webgl) {
         window.Module.uewWasmParts = window.uewCoopParts;
         // the cooperative build (c18 on) takes guest memory down to 2064 MB; the real-thread build stops at 2304
         if (window.Module.uewGuestMB) window.Module.uewGuestMB = 2064;
